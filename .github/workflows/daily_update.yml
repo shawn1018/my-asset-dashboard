@@ -1,0 +1,40 @@
+name: Daily Asset Auto Update
+
+on:
+  schedule:
+    # 每天 UTC 07:30 = 台灣時間下午 15:30 自動執行
+    - cron: '30 7 * * *'
+  workflow_dispatch: # 允許隨時手動點按鈕測試執行
+
+permissions:
+  contents: write # 允許寫入 last_run.txt 防止 60 天閒置停用
+
+jobs:
+  update-assets:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install gspread yfinance pandas
+
+      - name: Run daily asset updater
+        env:
+          GOOGLE_KEY: ${{ secrets.GOOGLE_KEY }}
+          SHEET_ID: ${{ secrets.SHEET_ID }}
+        run: python auto_update.py
+
+      - name: Keep repo active (prevent 60-day disable)
+        run: |
+          git config --local user.email "action@github.com"
+          git config --local user.name "GitHub Action"
+          echo "Last auto update (TW): $(TZ=Asia/Taipei date '+%Y-%m-%d %H:%M:%S')" > last_run.txt
+          git add last_run.txt
+          git commit -m "chore: daily asset update log" || echo "No changes"
+          git push
