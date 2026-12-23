@@ -47,7 +47,6 @@ def init_connection():
         for title, (rows, headers) in sheets_spec.items():
             try:
                 ws = sh.worksheet(title)
-                # 無痛升級舊版 Stocks_Bonds 欄位
                 if title == "Stocks_Bonds":
                     existing_headers = ws.row_values(1)
                     for col_name in ["manual_div", "manual_div_date"]:
@@ -82,33 +81,38 @@ ws_track = ws_map["Tracked_Items"]
 ws_item_hist = ws_map["Item_History"]
 
 # ==========================================
-# 2. 自動抓取股價、配息與匯率 (Yahoo Finance)
+# 2. 自動抓取股價、昨收、配息與匯率 (Yahoo Finance)
 # ==========================================
 DEFAULT_FX = {"TWD": 1.0, "USD": 32.5, "JPY": 0.21, "EUR": 34.5, "HKD": 4.15, "CNY": 4.45}
 
 @st.cache_data(ttl=1800)
 def fetch_fx_rates():
-    fx = DEFAULT_FX.copy()
+    fx_today = DEFAULT_FX.copy()
+    fx_prev = DEFAULT_FX.copy()
     pairs = {"USD": "TWD=X", "JPY": "JPYTWD=X", "EUR": "EURTWD=X", "HKD": "HKDTWD=X", "CNY": "CNYTWD=X"}
     live_ok = False
     for cur, sym in pairs.items():
         try:
             hist = yf.Ticker(sym).history(period="5d")
             if not hist.empty:
-                val = float(hist["Close"].dropna().iloc[-1])
-                if val > 0:
-                    fx[cur] = val
-                    if cur == "USD":
-                        live_ok = True
+                closes = hist["Close"].dropna()
+                if not closes.empty:
+                    val = float(closes.iloc[-1])
+                    prev_val = float(closes.iloc[-2]) if len(closes) >= 2 else val
+                    if val > 0:
+                        fx_today[cur] = val
+                        fx_prev[cur] = prev_val if prev_val > 0 else val
+                        if cur == "USD":
+                            live_ok = True
         except Exception:
             pass
-    return fx, live_ok
+    return fx_today, fx_prev, live_ok
 
 @st.cache_data(ttl=3600)
 def fetch_stock_info(raw_ticker: str):
     t = str(raw_ticker).strip().upper()
     empty_res = {
-        "price": 0.0, "symbol": t, "annual_div": 0.0,
+        "price": 0.0, "prev_close": 0.0, "symbol": t, "annual_div": 0.0,
         "div_freq": "無/未知", "last_div_date": "", "next_div_date": ""
     }
     if not t:
@@ -126,7 +130,10 @@ def fetch_stock_info(raw_ticker: str):
             if hist.empty or hist["Close"].dropna().empty:
                 continue
 
-            price = float(hist["Close"].dropna().iloc[-1])
+            closes = hist["Close"].dropna()
+            price = float(closes.iloc[-1])
+            prev_close = float(closes.iloc[-2]) if len(closes) >= 2 else price
+
             annual_div = 0.0
             div_freq = "無配息"
             last_div_date = ""
@@ -153,7 +160,6 @@ def fetch_stock_info(raw_ticker: str):
                         est_dt += timedelta(days=step_days)
                     next_div_date = f"{est_dt.strftime('%Y-%m-%d')} (估)"
 
-            # 嘗試取得官方已公告的未來除息/配息日
             try:
                 cal = tk.calendar
                 if isinstance(cal, dict):
@@ -172,6 +178,7 @@ def fetch_stock_info(raw_ticker: str):
 
             return {
                 "price": price,
+                "prev_close": prev_close,
                 "symbol": sym,
                 "annual_div": annual_div,
                 "div_freq": div_freq,
@@ -218,13 +225,14 @@ def load_all_data(_ws_sb, _ws_re, _ws_cash, _ws_hist, _ws_track, _ws_item_hist):
 df_sb, df_re, df_cash, df_hist, df_track, df_item_hist = load_all_data(
     ws_sb, ws_re, ws_cash, ws_hist, ws_track, ws_item_hist
 )
-fx_rates, fx_live = fetch_fx_rates()
+fx_rates, fx_prev_rates, fx_live = fetch_fx_rates()
 
 # ==========================================
-# 4. 計算三大資產與預估股息
+# 4. 計算三大資產、每日漲跌與預估股息
 # ==========================================
 sb_total_twd = 0.0
 sb_cost_twd = 0.0
+sb_market_diff_twd = 0.0
 total_est_div_twd = 0.0
 
 if not df_sb.empty:
@@ -232,14 +240,21 @@ if not df_sb.empty:
         df_sb[col] = pd.to_numeric(df_sb[col], errors="coerce").fillna(0.0)
     df_sb["currency"] = df_sb["currency"].replace("", "TWD")
 
-    prices, matched_syms, auto_divs, freqs, last_dates, next_dates = [], [], [], [], [], []
+    prices, prev_closes, matched_syms, auto_divs, freqs, last_dates, next_dates = [], [], [], [], [], [], []
     for _, row in df_sb.iterrows():
         info = fetch_stock_info(row["ticker"])
-        p = float(row["manual_price"]) if row["manual_price"] > 0 else info["price"]
+        if row["manual_price"] > 0:
+            p = float(row["manual_price"])
+            pc = p
+        else:
+            p = info["price"]
+            pc = info["prev_close"]
+
         d_per_share = float(row["manual_div"]) if row["manual_div"] > 0 else info["annual_div"]
         n_date = row["manual_div_date"].strip() if str(row["manual_div_date"]).strip() else info["next_div_date"]
 
         prices.append(p)
+        prev_closes.append(pc)
         matched_syms.append(info["symbol"])
         auto_divs.append(d_per_share)
         freqs.append(info["div_freq"])
@@ -247,9 +262,16 @@ if not df_sb.empty:
         next_dates.append(n_date)
 
     df_sb["現價(原幣)"] = prices
+    df_sb["昨日收盤"] = prev_closes
     df_sb["報價代碼"] = matched_syms
     df_sb["匯率"] = df_sb["currency"].map(fx_rates).fillna(1.0)
+    df_sb["昨日匯率"] = df_sb["currency"].map(fx_prev_rates).fillna(1.0)
     df_sb["現值(台幣)"] = df_sb["shares"] * df_sb["現價(原幣)"] * df_sb["匯率"]
+    df_sb["昨日現值(台幣)"] = df_sb["shares"] * df_sb["昨日收盤"] * df_sb["昨日匯率"]
+    df_sb["今日漲跌(台幣)"] = df_sb["現值(台幣)"] - df_sb["昨日現值(台幣)"]
+    df_sb["日漲跌幅%"] = df_sb.apply(
+        lambda r: (r["今日漲跌(台幣)"] / r["昨日現值(台幣)"] * 100) if r["昨日現值(台幣)"] > 0 else 0.0, axis=1
+    )
     df_sb["成本(台幣)"] = df_sb["shares"] * df_sb["avg_cost"] * df_sb["匯率"]
     df_sb["未實現損益"] = df_sb.apply(
         lambda r: (r["現值(台幣)"] - r["成本(台幣)"]) if r["avg_cost"] > 0 else 0.0, axis=1
@@ -268,6 +290,7 @@ if not df_sb.empty:
 
     sb_total_twd = float(df_sb["現值(台幣)"].sum())
     sb_cost_twd = float(df_sb.loc[df_sb["avg_cost"] > 0, "成本(台幣)"].sum())
+    sb_market_diff_twd = float(df_sb["今日漲跌(台幣)"].sum())
     total_est_div_twd = float(df_sb["預估年股息(台幣)"].sum())
 
 # --- 房產 ---
@@ -285,12 +308,17 @@ if not df_re.empty:
 
 # --- 現金 ---
 cash_total_twd = 0.0
+cash_fx_diff_twd = 0.0
 if not df_cash.empty:
     df_cash["amount"] = pd.to_numeric(df_cash["amount"], errors="coerce").fillna(0.0)
     df_cash["currency"] = df_cash["currency"].replace("", "TWD")
     df_cash["匯率"] = df_cash["currency"].map(fx_rates).fillna(1.0)
+    df_cash["昨日匯率"] = df_cash["currency"].map(fx_prev_rates).fillna(1.0)
     df_cash["折合台幣"] = df_cash["amount"] * df_cash["匯率"]
+    df_cash["昨日折合台幣"] = df_cash["amount"] * df_cash["昨日匯率"]
+    df_cash["今日匯率漲跌(台幣)"] = df_cash["折合台幣"] - df_cash["昨日折合台幣"]
     cash_total_twd = float(df_cash["折合台幣"].sum())
+    cash_fx_diff_twd = float(df_cash["今日匯率漲跌(台幣)"].sum())
 
 total_net_worth = sb_total_twd + re_net_twd + cash_total_twd
 total_gross_assets = sb_total_twd + re_gross_twd + cash_total_twd
@@ -323,7 +351,6 @@ def upsert_today_snapshots(force_update=False):
     global df_hist, df_item_hist
     changed = False
 
-    # A. 總資產 History
     row_vals = [
         today_str, round(sb_total_twd), round(re_net_twd), round(re_gross_twd),
         round(re_mortgage_twd), round(cash_total_twd), round(total_net_worth), round(fx_rates["USD"], 3),
@@ -345,7 +372,6 @@ def upsert_today_snapshots(force_update=False):
         df_hist = pd.concat([df_hist, pd.DataFrame([new_h])], ignore_index=True)
         changed = True
 
-    # B. 各項目 Item_History
     if not df_track.empty:
         active_items = df_track[df_track["active"] & (df_track["item_name"].str.strip() != "")]
         existing_pairs = {}
@@ -384,7 +410,7 @@ def upsert_today_snapshots(force_update=False):
 upsert_today_snapshots(force_update=False)
 
 # ==========================================
-# 6. 工具函式
+# 6. 工具與樣式函式 (漲綠字、跌紅字)
 # ==========================================
 def fmt_twd(num):
     if num is None or pd.isna(num):
@@ -396,6 +422,37 @@ def fmt_twd(num):
     elif abs_n >= 10_000:
         return f"{prefix}${abs_n/10_000:.1f}萬"
     return f"{prefix}${abs_n:,.0f}"
+
+def fmt_metric_delta(diff, prev_base, suffix=""):
+    """回傳給 st.metric 的 (文字, delta_color)：+ 號開頭為綠字↑，- 號開頭為紅字↓"""
+    if abs(diff) < 0.5:
+        return f"持平 $0 (0.00%) {suffix}".strip(), "off"
+    pct = (diff / abs(prev_base) * 100) if prev_base != 0 else 0.0
+    if diff > 0:
+        return f"+{fmt_twd(diff)} ({pct:+.2f}%) {suffix}".strip(), "normal"
+    return f"-{fmt_twd(abs(diff))} ({pct:+.2f}%) {suffix}".strip(), "normal"
+
+def fmt_arrow_amt(val):
+    if abs(val) < 0.5:
+        return "— $0"
+    if val > 0:
+        return f"▲ +${val:,.0f}"
+    return f"▼ -${abs(val):,.0f}"
+
+def fmt_arrow_pct(pct):
+    if abs(pct) < 0.005:
+        return "— 0.00%"
+    if pct > 0:
+        return f"▲ +{pct:.2f}%"
+    return f"▼ {pct:.2f}%"
+
+def style_change_text(val):
+    s = str(val)
+    if s.startswith("▲") or s.startswith("+"):
+        return "color: #09AB3B; font-weight: 600;"
+    elif s.startswith("▼") or s.startswith("-"):
+        return "color: #FF2B2B; font-weight: 600;"
+    return "color: #808495;"
 
 def save_and_reload(msg="已同步雲端！"):
     st.cache_data.clear()
@@ -430,12 +487,14 @@ def apply_editor_changes(ws, df_source, editor_state):
             ws.batch_update(updates)
 
 # ==========================================
-# 7. 側邊欄與頂部 KPI 看板
+# 7. 側邊欄與頂部 KPI 看板（含漲跌數字＋箭頭）
 # ==========================================
 with st.sidebar:
     st.header("⚙️ 即時報價與操作")
     st.caption(f"台灣時間：{get_tw_now().strftime('%Y-%m-%d %H:%M')}")
-    st.metric("美元匯率 (USD/TWD)", f"{fx_rates['USD']:.2f}", help="即時抓取自 Yahoo Finance" if fx_live else "使用預設匯率")
+    fx_diff = fx_rates["USD"] - fx_prev_rates["USD"]
+    fx_delta_str = f"{fx_diff:+.3f}" if abs(fx_diff) >= 0.001 else "持平"
+    st.metric("美元匯率 (USD/TWD)", f"{fx_rates['USD']:.2f}", delta=fx_delta_str, delta_color="normal" if abs(fx_diff) >= 0.001 else "off", help="即時抓取自 Yahoo Finance" if fx_live else "使用預設匯率")
     if st.button("🔄 強制抓取最新股價與股息", width="stretch"):
         fetch_fx_rates.clear()
         fetch_stock_info.clear()
@@ -451,19 +510,71 @@ with st.sidebar:
 re_display_val = re_net_twd if view_mode == "淨資產 (扣房貸)" else re_gross_twd
 main_total_val = sb_total_twd + re_display_val + cash_total_twd
 
+# 計算頂部 KPI 的每日漲跌（優先對比 History 前一日；若為首日則以今日市場/匯率波動顯示）
+df_hist_prev = pd.DataFrame()
+if not df_hist.empty:
+    df_hist_prev = df_hist[df_hist["date"] < today_str].copy()
+    if not df_hist_prev.empty:
+        df_hist_prev = df_hist_prev.sort_values("date")
+
+if not df_hist_prev.empty:
+    prev_row = df_hist_prev.iloc[-1]
+    prev_date_lbl = f"較 {prev_row['date']}"
+    prev_sb = float(pd.to_numeric(prev_row["stocks_bonds_twd"], errors="coerce") or 0.0)
+    re_col = "real_estate_net_twd" if view_mode == "淨資產 (扣房貸)" else "real_estate_gross_twd"
+    prev_re = float(pd.to_numeric(prev_row[re_col], errors="coerce") or 0.0)
+    prev_cash = float(pd.to_numeric(prev_row["cash_twd"], errors="coerce") or 0.0)
+    prev_total = prev_sb + prev_re + prev_cash
+
+    diff_total = main_total_val - prev_total
+    diff_sb = sb_total_twd - prev_sb
+    diff_re = re_display_val - prev_re
+    diff_cash = cash_total_twd - prev_cash
+else:
+    prev_date_lbl = "今日市場波動"
+    diff_sb = sb_market_diff_twd
+    diff_re = 0.0
+    diff_cash = cash_fx_diff_twd
+    diff_total = diff_sb + diff_cash
+    prev_sb = sb_total_twd - diff_sb
+    prev_re = re_display_val
+    prev_cash = cash_total_twd - diff_cash
+    prev_total = main_total_val - diff_total
+
+d_tot_txt, d_tot_clr = fmt_metric_delta(diff_total, prev_total, prev_date_lbl)
+d_sb_txt, d_sb_clr = fmt_metric_delta(diff_sb, prev_sb, prev_date_lbl)
+d_re_txt, d_re_clr = fmt_metric_delta(diff_re, prev_re, prev_date_lbl)
+d_cash_txt, d_cash_clr = fmt_metric_delta(diff_cash, prev_cash, prev_date_lbl)
+
 st.title("💎 個人總資產中控台")
 c1, c2, c3, c4, c5 = st.columns(5)
-c1.metric("💎 總淨資產" if view_mode == "淨資產 (扣房貸)" else "🏦 總資產規模", fmt_twd(main_total_val), f"負債 {fmt_twd(re_mortgage_twd)}" if re_mortgage_twd > 0 else None, delta_color="inverse")
-sb_roi = ((sb_total_twd - sb_cost_twd) / sb_cost_twd * 100) if sb_cost_twd > 0 else 0
-c2.metric("📈 股票債券", fmt_twd(sb_total_twd), f"{sb_roi:+.1f}% (有填成本者)" if sb_cost_twd > 0 else None)
-c3.metric("💰 預估年股息", fmt_twd(total_est_div_twd), f"約 {fmt_twd(total_est_div_twd/12)} / 月" if total_est_div_twd > 0 else None)
-c4.metric("🏠 房產淨值" if view_mode == "淨資產 (扣房貸)" else "🏠 房產總市價", fmt_twd(re_display_val), f"市價 {fmt_twd(re_gross_twd)}" if view_mode == "淨資產 (扣房貸)" and re_gross_twd > 0 else None)
-c5.metric("💵 現金水位", fmt_twd(cash_total_twd))
+
+with c1:
+    st.metric("💎 總淨資產" if view_mode == "淨資產 (扣房貸)" else "🏦 總資產規模", fmt_twd(main_total_val), delta=d_tot_txt, delta_color=d_tot_clr)
+    if re_mortgage_twd > 0:
+        st.caption(f"房貸負債：{fmt_twd(re_mortgage_twd)}")
+
+with c2:
+    st.metric("📈 股票債券", fmt_twd(sb_total_twd), delta=d_sb_txt, delta_color=d_sb_clr)
+    if sb_cost_twd > 0:
+        sb_roi = (sb_total_twd - sb_cost_twd) / sb_cost_twd * 100
+        st.caption(f"帳面總報酬：{sb_roi:+.1f}%")
+
+with c3:
+    st.metric("💰 預估年股息", fmt_twd(total_est_div_twd), delta=f"約 {fmt_twd(total_est_div_twd/12)} / 月" if total_est_div_twd > 0 else None, delta_color="off")
+
+with c4:
+    st.metric("🏠 房產淨值" if view_mode == "淨資產 (扣房貸)" else "🏠 房產總市價", fmt_twd(re_display_val), delta=d_re_txt, delta_color=d_re_clr)
+    if view_mode == "淨資產 (扣房貸)" and re_gross_twd > 0:
+        st.caption(f"房產市價：{fmt_twd(re_gross_twd)}")
+
+with c5:
+    st.metric("💵 現金水位", fmt_twd(cash_total_twd), delta=d_cash_txt, delta_color=d_cash_clr)
 
 st.divider()
 
 # ==========================================
-# 8. 全景視覺化圖表 (資產配置 + 總資產曲線)
+# 8. 全景視覺化圖表 + 所有項目每日漲跌明細
 # ==========================================
 g1, g2 = st.columns([1, 1.4])
 
@@ -504,6 +615,108 @@ with g2:
     else:
         st.info("💡 新增資產後，系統每天會自動在此紀錄資產走勢")
 
+# --- 所有項目每日漲跌明細（漲綠字▲、跌紅字▼） ---
+prev_item_val_map = {}
+if not df_item_hist.empty:
+    df_ih_prev = df_item_hist[df_item_hist["date"] < today_str].copy()
+    if not df_ih_prev.empty:
+        df_ih_prev["value_twd"] = pd.to_numeric(df_ih_prev["value_twd"], errors="coerce").fillna(0.0)
+        df_ih_prev = df_ih_prev.sort_values("date")
+        for _, r in df_ih_prev.iterrows():
+            prev_item_val_map[str(r["item_name"]).strip()] = float(r["value_twd"])
+
+track_key_to_name = {}
+if not df_track.empty:
+    for _, tr in df_track.iterrows():
+        track_key_to_name[(str(tr["source_type"]).strip(), str(tr["source_key"]).strip().upper())] = str(tr["item_name"]).strip()
+
+all_daily_rows = []
+if not df_sb.empty:
+    for _, r in df_sb.iterrows():
+        label = f"{r['name']} ({r['ticker']})" if str(r["name"]).strip() else r["ticker"]
+        cur_v = float(r["現值(台幣)"])
+        diff_v = float(r["今日漲跌(台幣)"])
+        pct_v = float(r["日漲跌幅%"])
+        all_daily_rows.append({
+            "項目名稱": label,
+            "類別": f"股票債券-{r['asset_type']}",
+            "今日現值(台幣)": cur_v,
+            "前日基準(台幣)": float(r["昨日現值(台幣)"]),
+            "每日漲跌(台幣)": fmt_arrow_amt(diff_v),
+            "漲跌幅%": fmt_arrow_pct(pct_v),
+            "_sort_abs": abs(diff_v)
+        })
+
+if not df_re.empty:
+    for _, r in df_re.iterrows():
+        nm = str(r["name"]).strip()
+        cur_v = float(r["房產淨值"] if view_mode == "淨資產 (扣房貸)" else r["market_value"])
+        t_name = track_key_to_name.get(("房產淨值" if view_mode == "淨資產 (扣房貸)" else "房產市價", nm.upper()), f"{nm} (淨值)")
+        prev_v = prev_item_val_map.get(t_name, prev_item_val_map.get(nm, cur_v))
+        diff_v = cur_v - prev_v
+        pct_v = (diff_v / abs(prev_v) * 100) if prev_v != 0 else 0.0
+        all_daily_rows.append({
+            "項目名稱": nm,
+            "類別": "房產" + ("(淨值)" if view_mode == "淨資產 (扣房貸)" else "(市價)"),
+            "今日現值(台幣)": cur_v,
+            "前日基準(台幣)": prev_v,
+            "每日漲跌(台幣)": fmt_arrow_amt(diff_v),
+            "漲跌幅%": fmt_arrow_pct(pct_v),
+            "_sort_abs": abs(diff_v)
+        })
+
+if not df_cash.empty:
+    for _, r in df_cash.iterrows():
+        nm = str(r["name"]).strip()
+        cur_v = float(r["折合台幣"])
+        t_name = track_key_to_name.get(("現金", nm.upper()), nm)
+        if t_name in prev_item_val_map:
+            prev_v = prev_item_val_map[t_name]
+        else:
+            prev_v = float(r["昨日折合台幣"])
+        diff_v = cur_v - prev_v
+        pct_v = (diff_v / abs(prev_v) * 100) if prev_v != 0 else 0.0
+        all_daily_rows.append({
+            "項目名稱": f"{nm} ({r['currency']})",
+            "類別": "現金存款",
+            "今日現值(台幣)": cur_v,
+            "前日基準(台幣)": prev_v,
+            "每日漲跌(台幣)": fmt_arrow_amt(diff_v),
+            "漲跌幅%": fmt_arrow_pct(pct_v),
+            "_sort_abs": abs(diff_v)
+        })
+
+if not df_track.empty:
+    for _, tr in df_track[df_track["active"] & (df_track["source_type"] == "自訂金額")].iterrows():
+        nm = str(tr["item_name"]).strip()
+        cur_v = float(tr["目前現值(台幣)"])
+        prev_v = prev_item_val_map.get(nm, cur_v)
+        diff_v = cur_v - prev_v
+        pct_v = (diff_v / abs(prev_v) * 100) if prev_v != 0 else 0.0
+        all_daily_rows.append({
+            "項目名稱": nm,
+            "類別": "自訂追蹤項目",
+            "今日現值(台幣)": cur_v,
+            "前日基準(台幣)": prev_v,
+            "每日漲跌(台幣)": fmt_arrow_amt(diff_v),
+            "漲跌幅%": fmt_arrow_pct(pct_v),
+            "_sort_abs": abs(diff_v)
+        })
+
+with st.expander("📊 所有項目每日漲跌明細（漲綠字 ▲ / 跌紅字 ▼）", expanded=True):
+    if all_daily_rows:
+        df_daily = pd.DataFrame(all_daily_rows).sort_values("_sort_abs", ascending=False).drop(columns=["_sort_abs"])
+        styled_daily = df_daily.style.map(style_change_text, subset=["每日漲跌(台幣)", "漲跌幅%"])
+        st.dataframe(
+            styled_daily, width="stretch", hide_index=True,
+            column_config={
+                "今日現值(台幣)": st.column_config.NumberColumn("今日現值(台幣)", format="$%d"),
+                "前日基準(台幣)": st.column_config.NumberColumn("前日基準(台幣)", format="$%d"),
+            }
+        )
+    else:
+        st.info("💡 新增資產後，這裡會自動顯示所有項目的每日漲跌明細")
+
 # ==========================================
 # 9. 五大管理分頁
 # ==========================================
@@ -538,10 +751,13 @@ with tab_sb:
 
     if not df_sb.empty:
         avg_yield = (total_est_div_twd / sb_total_twd * 100) if sb_total_twd > 0 else 0
-        m1, m2, m3 = st.columns(3)
-        m1.metric("💰 預估年領總股息", fmt_twd(total_est_div_twd))
-        m2.metric("🗓 平均每月被動收入", fmt_twd(total_est_div_twd / 12))
-        m3.metric("📊 股票債券整體殖利率", f"{avg_yield:.2f}%")
+        sb_prev_mkt = sb_total_twd - sb_market_diff_twd
+        sb_mkt_txt, sb_mkt_clr = fmt_metric_delta(sb_market_diff_twd, sb_prev_mkt, "今日市場")
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("📊 今日股市損益", fmt_twd(sb_market_diff_twd), delta=sb_mkt_txt, delta_color=sb_mkt_clr)
+        m2.metric("💰 預估年領總股息", fmt_twd(total_est_div_twd))
+        m3.metric("🗓 平均每月被動收入", fmt_twd(total_est_div_twd / 12))
+        m4.metric("🎯 股票債券整體殖利率", f"{avg_yield:.2f}%")
 
         missing_tickers = df_sb[(df_sb["現價(原幣)"] == 0) & (df_sb["manual_price"] == 0)]["ticker"].tolist()
         if missing_tickers:
@@ -559,16 +775,19 @@ with tab_sb:
                 "manual_price": st.column_config.NumberColumn("手動市價(0=自動)", format="%.2f"),
                 "manual_div": st.column_config.NumberColumn("手動年配息/股(0=自動)", format="%.3f"),
                 "manual_div_date": "手動配息日(留空=自動)",
+                "昨日收盤": st.column_config.NumberColumn("昨日收盤", format="%.2f", disabled=True),
                 "現價(原幣)": st.column_config.NumberColumn("最新市價", format="%.2f", disabled=True),
                 "現值(台幣)": st.column_config.NumberColumn("台幣現值", format="$%d", disabled=True),
-                "未實現損益": st.column_config.NumberColumn("未實現損益", format="$%d", disabled=True),
-                "報酬率%": st.column_config.NumberColumn("報酬率%", format="%.1f%%", disabled=True),
+                "今日漲跌(台幣)": st.column_config.NumberColumn("今日漲跌(台幣)", format="$%d", disabled=True),
+                "日漲跌幅%": st.column_config.NumberColumn("日漲跌幅%", format="%.2f%%", disabled=True),
+                "未實現損益": st.column_config.NumberColumn("總未實現損益", format="$%d", disabled=True),
+                "報酬率%": st.column_config.NumberColumn("總報酬率%", format="%.1f%%", disabled=True),
                 "預估年股息(台幣)": st.column_config.NumberColumn("預估年股息(台幣)", format="$%d", disabled=True),
                 "預估殖利率%": st.column_config.NumberColumn("殖利率%", format="%.2f%%", disabled=True),
                 "配息頻率": st.column_config.TextColumn("頻率", disabled=True),
                 "最近除息日": st.column_config.TextColumn("最近除息日", disabled=True),
                 "下次配息日": st.column_config.TextColumn("推估/公告下次配息日", disabled=True),
-                "報價代碼": None, "匯率": None, "成本(台幣)": None, "每股年股息": None, "_sheet_row": None
+                "報價代碼": None, "匯率": None, "昨日匯率": None, "昨日現值(台幣)": None, "成本(台幣)": None, "每股年股息": None, "_sheet_row": None
             },
             hide_index=True
         )
@@ -579,7 +798,6 @@ with tab_sb:
             except Exception as e:
                 st.error(f"儲存失敗: {e}")
 
-        # 配息行事曆總覽
         div_cal_df = df_sb[df_sb["預估年股息(台幣)"] > 0][["ticker", "name", "配息頻率", "最近除息日", "下次配息日", "預估殖利率%", "預估年股息(台幣)"]].copy()
         if not div_cal_df.empty:
             st.subheader("📅 領息與配息日期一覽表")
@@ -657,7 +875,8 @@ with tab_cash:
                 "amount": st.column_config.NumberColumn("原幣金額", format="%.2f"),
                 "匯率": st.column_config.NumberColumn("對台幣匯率", format="%.3f", disabled=True),
                 "折合台幣": st.column_config.NumberColumn("折合台幣", format="$%d", disabled=True),
-                "note": "備註", "_sheet_row": None
+                "今日匯率漲跌(台幣)": st.column_config.NumberColumn("今日匯率漲跌", format="$%d", disabled=True),
+                "note": "備註", "昨日匯率": None, "昨日折合台幣": None, "_sheet_row": None
             },
             hide_index=True
         )
@@ -668,12 +887,12 @@ with tab_cash:
             except Exception as e:
                 st.error(f"儲存失敗: {e}")
 
-# --- Tab 4: 各項目變化曲線 (自由增減設定) ---
+# --- Tab 4: 各項目變化曲線 (自由增減設定 + 每日漲跌) ---
 with tab_curve:
     st.subheader("📉 各項目變化曲線與自由追蹤設定")
 
     with st.expander("⚙️ 追蹤項目設定（自由增減 / 一鍵匯入）", expanded=df_track.empty):
-        col_btn1, col_btn2 = st.columns([1, 2])
+        col_btn1, _ = st.columns([1, 2])
         if col_btn1.button("🔄 一鍵匯入目前所有資產項目", width="stretch"):
             existing_keys = set()
             if not df_track.empty:
@@ -748,14 +967,12 @@ with tab_curve:
                 upsert_today_snapshots(force_update=True)
                 save_and_reload("已更新今日所有項目快照！")
 
-    # 繪製各項目變化曲線
     if not df_item_hist.empty:
         df_ih = df_item_hist.copy()
         df_ih["date"] = pd.to_datetime(df_ih["date"], errors="coerce")
         df_ih["value_twd"] = pd.to_numeric(df_ih["value_twd"], errors="coerce").fillna(0.0)
         df_ih = df_ih.dropna(subset=["date"]).sort_values(["item_name", "date"])
 
-        # 預設顯示目前啟用中的項目
         active_names = df_track[df_track["active"]]["item_name"].tolist() if not df_track.empty else []
         all_recorded_names = sorted(df_ih["item_name"].unique().tolist())
         default_sel = [n for n in active_names if n in all_recorded_names] or all_recorded_names
@@ -786,7 +1003,6 @@ with tab_curve:
             fig_items.update_layout(height=420, hovermode="x unified", yaxis=dict(tickformat=y_fmt), legend=dict(orientation="h", y=-0.2))
             st.plotly_chart(fig_items, width="stretch")
 
-            # 各項目變化統計表
             summary_rows = []
             for iname, grp in df_plot.groupby("item_name"):
                 grp = grp.sort_values("date")
@@ -794,38 +1010,46 @@ with tab_curve:
                 prev_v = float(grp["value_twd"].iloc[-2]) if len(grp) >= 2 else latest_v
                 first_v = float(grp["value_twd"].iloc[0])
                 diff_prev = latest_v - prev_v
+                pct_prev = (diff_prev / abs(prev_v) * 100) if prev_v != 0 else 0.0
                 diff_total = latest_v - first_v
                 pct_total = (diff_total / abs(first_v) * 100) if first_v != 0 else 0.0
                 summary_rows.append({
                     "項目名稱": iname,
                     "最新金額": latest_v,
-                    "較前次變化": diff_prev,
-                    "期間總變化金額": diff_total,
-                    "期間總變化率%": pct_total,
+                    "每日漲跌": fmt_arrow_amt(diff_prev),
+                    "日漲跌幅%": fmt_arrow_pct(pct_prev),
+                    "期間總變化": fmt_arrow_amt(diff_total),
+                    "期間變化率%": fmt_arrow_pct(pct_total),
                     "紀錄天數": len(grp)
                 })
-            st.subheader("📋 追蹤項目變化明細")
+            st.subheader("📋 追蹤項目每日漲跌與期間變化")
+            df_sum = pd.DataFrame(summary_rows)
+            styled_sum = df_sum.style.map(style_change_text, subset=["每日漲跌", "日漲跌幅%", "期間總變化", "期間變化率%"])
             st.dataframe(
-                pd.DataFrame(summary_rows), width="stretch", hide_index=True,
-                column_config={
-                    "最新金額": st.column_config.NumberColumn("最新金額", format="$%d"),
-                    "較前次變化": st.column_config.NumberColumn("較前次變化", format="$%d"),
-                    "期間總變化金額": st.column_config.NumberColumn("期間總變化金額", format="$%d"),
-                    "期間總變化率%": st.column_config.NumberColumn("期間總變化率%", format="%.2f%%"),
-                }
+                styled_sum, width="stretch", hide_index=True,
+                column_config={"最新金額": st.column_config.NumberColumn("最新金額", format="$%d")}
             )
         else:
             st.info("請至少選擇 1 個項目來繪製曲線。")
     else:
-        st.info("💡 請先點擊上方「🔄 一鍵匯入目前所有資產項目」並點「📸 更新今日全部資產快照」，即可開始記錄每日曲線！")
+        st.info("💡 請先點擊上方「🔄 一鍵匯入目前所有資產項目」並點「📸 儲存設定後立即更新今日項目快照」，即可開始記錄每日曲線！")
 
 # --- Tab 5: 每日總資產紀錄 ---
 with tab_hist:
     st.subheader("📜 每日總資產快照紀錄")
     st.caption("每天首次開啟網頁（或由 GitHub Actions 每天 15:30 背景執行）會自動寫入當日紀錄。")
     if not df_hist.empty:
-        df_h_disp = df_hist.sort_values("date", ascending=False).drop(columns=["_sheet_row"], errors="ignore")
-        df_h_disp.columns = ["日期", "股票債券(TWD)", "房產淨值(TWD)", "房產市價(TWD)", "房貸負債(TWD)", "現金(TWD)", "總淨資產(TWD)", "美元匯率"]
-        st.dataframe(df_h_disp, width="stretch", hide_index=True)
+        df_h_disp = df_hist.sort_values("date", ascending=True).drop(columns=["_sheet_row"], errors="ignore").copy()
+        df_h_disp["total_net_worth_num"] = pd.to_numeric(df_h_disp["total_net_worth"], errors="coerce").fillna(0)
+        df_h_disp["diff"] = df_h_disp["total_net_worth_num"].diff().fillna(0)
+        df_h_disp["prev"] = df_h_disp["total_net_worth_num"].shift(1).fillna(df_h_disp["total_net_worth_num"])
+        df_h_disp["每日淨資產漲跌"] = df_h_disp["diff"].apply(fmt_arrow_amt)
+        df_h_disp["日漲跌幅%"] = df_h_disp.apply(
+            lambda r: fmt_arrow_pct((r["diff"] / abs(r["prev"]) * 100) if r["prev"] != 0 else 0.0), axis=1
+        )
+        df_h_disp = df_h_disp.drop(columns=["total_net_worth_num", "diff", "prev"]).sort_values("date", ascending=False)
+        df_h_disp.columns = ["日期", "股票債券(TWD)", "房產淨值(TWD)", "房產市價(TWD)", "房貸負債(TWD)", "現金(TWD)", "總淨資產(TWD)", "美元匯率", "每日淨資產漲跌", "日漲跌幅%"]
+        styled_h = df_h_disp.style.map(style_change_text, subset=["每日淨資產漲跌", "日漲跌幅%"])
+        st.dataframe(styled_h, width="stretch", hide_index=True)
     else:
         st.info("目前尚未有歷史紀錄。")
